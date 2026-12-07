@@ -18,7 +18,6 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,7 +31,8 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public final class WeChatAntiRecall extends XposedModule {
     static final String TARGET_PACKAGE = "com.tencent.mm";
     static final String CLICK_TEXT = "\u4e00\u6761\u6d88\u606f";
-    static final String LOCATOR_PREFIX = "wechat-antirecall://locate?localId=";
+    private static final boolean DEBUG = false;
+    private static final String TAG = "MsgHelper";
 
     static final VersionSpec[] SUPPORTED_VERSIONS = {
             new VersionSpec(
@@ -141,7 +141,6 @@ public final class WeChatAntiRecall extends XposedModule {
         return builder.toString();
     }
 
-    private static final String TAG = "WeChatAntiRecall";
     private static final int CACHE_LIMIT = 512;
 
     private final AtomicBoolean attachHookInstalled = new AtomicBoolean(false);
@@ -149,8 +148,6 @@ public final class WeChatAntiRecall extends XposedModule {
     private final BoundedSet<String> insertedMarkers = new BoundedSet<>(CACHE_LIMIT);
     private final BoundedMap<Long, LocatorTarget> markerTargets =
             new BoundedMap<>(CACHE_LIMIT);
-    private final BoundedSet<Long> spanAppliedLogged = new BoundedSet<>(CACHE_LIMIT);
-    private final BoundedSet<Long> missingTargetLogged = new BoundedSet<>(CACHE_LIMIT);
     private final ScheduledThreadPoolExecutor finalizer = createFinalizer();
 
     private volatile boolean mainProcess;
@@ -161,10 +158,7 @@ public final class WeChatAntiRecall extends XposedModule {
         mainProcess = TARGET_PACKAGE.equals(param.getProcessName());
         if (!mainProcess) {
             detach();
-            return;
         }
-        info("module loaded in main process; framework=" + getFrameworkName()
-                + ' ' + getFrameworkVersion() + " api=" + getApiVersion());
     }
 
     @Override
@@ -181,16 +175,15 @@ public final class WeChatAntiRecall extends XposedModule {
             hook(attach)
                     .setPriority(XposedInterface.PRIORITY_HIGHEST)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("wechat-antirecall.application-attach")
+                    .setId("mh.app.attach")
                     .intercept(chain -> {
                         Object result = chain.proceed();
                         Context context = (Context) chain.getArg(0);
                         installBusinessHooks(context, param.getClassLoader());
                         return result;
                     });
-            info("deterministic attach boundary armed; no delayed protection window");
         } catch (Throwable error) {
-            failure("failed to hook Application.attach", error);
+            failure("attach hook failed", error);
         }
     }
 
@@ -201,10 +194,9 @@ public final class WeChatAntiRecall extends XposedModule {
             PackageInfo info = appContext.getPackageManager().getPackageInfo(TARGET_PACKAGE, 0);
             long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                     ? info.getLongVersionCode() : info.versionCode;
-            this.info("loading for WeChat " + info.versionName + " (" + versionCode + ")");
             VersionSpec spec = findVersionSpec(info.versionName, versionCode);
             if (spec == null) {
-                this.info("unsupported version; business hooks are not installed");
+                info("unsupported version: " + info.versionName);
                 return;
             }
 
@@ -213,11 +205,9 @@ public final class WeChatAntiRecall extends XposedModule {
             hookNativeLocatorSpan(cache);
             hookSystemMessageRenderer(cache);
             hookRevokeHandler(cache);
-            this.info("hooks installed at Application.attach for WeChat "
-                    + spec.versionName + " (" + spec.versionCode
-                    + "): recall path + native locator");
+            info("hooks ready: " + spec.versionName);
         } catch (Throwable error) {
-            failure("business hook installation failed", error);
+            failure("business hook install failed", error);
         }
     }
 
@@ -225,7 +215,7 @@ public final class WeChatAntiRecall extends XposedModule {
         hook(cache.revokeMethod)
                 .setPriority(10_000)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("wechat-antirecall.revoke")
+                .setId("mh.msg.revoke")
                 .intercept(chain -> {
                     RecallContext recall;
                     try {
@@ -234,9 +224,11 @@ public final class WeChatAntiRecall extends XposedModule {
                         Object storage = cache.getMessageStorage();
                         Object original = invoke(cache.storageFindMessage, storage,
                                 talker, serverId);
+                        if (original == null) {
+                            return chain.proceed();
+                        }
                         long localId = number(invoke(cache.messageGetId, original)).longValue();
                         if (localId == 0) {
-                            info("revoke target not found serverId=" + serverId);
                             return chain.proceed();
                         }
 
@@ -244,15 +236,11 @@ public final class WeChatAntiRecall extends XposedModule {
                         boolean nativeRevokeProcessed = Boolean.TRUE.equals(
                                 invoke(cache.messageIsNativeRevokeProcessed, original));
                         if (nativeRevokeProcessed || isNativeRecallType(type)) {
-                            info("native/self revoke already processed localId=" + localId
-                                    + " type=" + type + "; native handling preserved");
                             return chain.proceed();
                         }
 
                         int isSend = number(invoke(cache.messageIsSend, original)).intValue();
                         if (isSend != 0) {
-                            info("self revoke identified localId=" + localId
-                                    + "; native handling preserved");
                             return chain.proceed();
                         }
 
@@ -261,21 +249,15 @@ public final class WeChatAntiRecall extends XposedModule {
                         recall = new RecallContext(talker, serverId, localId, type, createTime,
                                 buildRecallNotice((String) chain.getArg(3)));
                     } catch (Throwable error) {
-                        failure("revoke inspection failed; native handling preserved", error);
+                        failure("revoke inspect failed", error);
                         return chain.proceed();
                     }
 
-                    // W6 already received and parsed the protocol event. Skip only g's local
-                    // destructive body, then insert the marker outside the sync callback locks.
-                    info("revoke identified localId=" + recall.localId
-                            + " serverId=" + recall.serverId
-                            + " originalType=" + recall.originalType
-                            + "; local overwrite skipped");
                     try {
                         finalizer.schedule(() -> finalizeRecall(recall),
                                 750, TimeUnit.MILLISECONDS);
                     } catch (Throwable error) {
-                        failure("recall marker scheduling failed", error);
+                        failure("marker schedule failed", error);
                     }
                     return null;
                 });
@@ -285,13 +267,13 @@ public final class WeChatAntiRecall extends XposedModule {
         hook(cache.spanOnClick)
                 .setPriority(10_000)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("wechat-antirecall.native-span-click")
+                .setId("mh.ui.span")
                 .intercept(chain -> {
                     Object tag;
                     try {
                         tag = invoke(cache.spanGetTag, chain.getThisObject());
                     } catch (Throwable error) {
-                        failure("native span tag read failed", error);
+                        failure("span tag read failed", error);
                         return chain.proceed();
                     }
                     if (!(tag instanceof LocatorTarget)) return chain.proceed();
@@ -311,15 +293,26 @@ public final class WeChatAntiRecall extends XposedModule {
         hook(cache.rendererMethod)
                 .setPriority(10_000)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("wechat-antirecall.system-renderer")
+                .setId("mh.ui.render")
                 .intercept(chain -> {
                     Object result = chain.proceed();
                     try {
                         Object item = chain.getArg(3);
+                        if (item == null) return result;
                         Object holder = cache.itemHolderField.get(item);
+                        if (holder == null) return result;
                         Object message = cache.holderMessageField.get(holder);
+                        if (message == null) return result;
+
                         int type = number(invoke(cache.messageGetType, message)).intValue();
                         if (type != 10000) return result;
+
+                        long markerLocalId = number(invoke(
+                                cache.messageGetId, message)).longValue();
+                        LocatorTarget target = markerTargets.get(markerLocalId);
+                        if (target == null || target.localId <= 0) {
+                            return result;
+                        }
 
                         String text = (String) invoke(cache.messageGetContent, message);
                         int start = text == null ? -1 : text.lastIndexOf(CLICK_TEXT);
@@ -327,40 +320,23 @@ public final class WeChatAntiRecall extends XposedModule {
                             return result;
                         }
 
-                        String talker = (String) invoke(cache.messageGetTalker, message);
-                        long markerLocalId = number(invoke(
-                                cache.messageGetId, message)).longValue();
-                        long originalLocalId = resolveOriginalLocalId(
-                                cache, message, markerLocalId);
-                        if (originalLocalId <= 0) {
-                            if (missingTargetLogged.add(markerLocalId)) {
-                                info("locator target unavailable markerLocalId=" + markerLocalId);
-                            }
-                            return result;
-                        }
-
                         Object nativeSpan = cache.spanConstructor.newInstance();
                         invoke(cache.spanSetColorConfig, nativeSpan, 1);
                         invoke(cache.spanSetTextBold, nativeSpan, true);
-                        invoke(cache.spanSetTag, nativeSpan,
-                                new LocatorTarget(talker, originalLocalId));
+                        invoke(cache.spanSetTag, nativeSpan, target);
 
                         SpannableString styled = new SpannableString(text);
                         styled.setSpan(nativeSpan, start, text.length(),
                                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                         Object neatTextView = cache.getNeatTextView(chain.getArg(0));
+                        if (neatTextView == null) return result;
                         invoke(cache.spanSetContext, nativeSpan,
                                 ((View) neatTextView).getContext());
                         cache.setNeatText(neatTextView, styled);
                         ((View) neatTextView).setClickable(true);
                         ((View) neatTextView).invalidate();
-                        if (spanAppliedLogged.add(markerLocalId)) {
-                            info("native locator span applied markerLocalId=" + markerLocalId
-                                    + " targetLocalId=" + originalLocalId
-                                    + " range=" + start + '-' + text.length());
-                        }
                     } catch (Throwable error) {
-                        failure("system marker rendering failed", error);
+                        failure("marker render failed", error);
                     }
                     return result;
                 });
@@ -378,38 +354,8 @@ public final class WeChatAntiRecall extends XposedModule {
             }
             cache.payloadLocalIdField.setLong(payload, target.localId);
             invoke(cache.eventPublish, event);
-            info("native locator dispatched targetLocalId=" + target.localId);
         } catch (Throwable error) {
-            failure("native locator dispatch failed", error);
-        }
-    }
-
-    private long resolveOriginalLocalId(
-            ReflectionCache cache, Object message, long markerLocalId) {
-        try {
-            long id = parseOriginalLocalId((String) invoke(cache.messageGetMsgSource, message));
-            if (id > 0) return id;
-        } catch (Throwable ignored) {
-        }
-        try {
-            long id = parseOriginalLocalId((String) invoke(cache.messageGetReserved, message));
-            if (id > 0) return id;
-        } catch (Throwable ignored) {
-        }
-        LocatorTarget cached = markerTargets.get(markerLocalId);
-        if (cached != null && cached.localId > 0) return cached.localId;
-
-        // Compatibility for markers created by 1.3.0. New markers always persist an
-        // explicit locator in two database-backed fields.
-        return markerLocalId > 1 ? markerLocalId - 1 : -1L;
-    }
-
-    private static long parseOriginalLocalId(String locator) {
-        if (locator == null || !locator.startsWith(LOCATOR_PREFIX)) return -1L;
-        try {
-            return Long.parseLong(locator.substring(LOCATOR_PREFIX.length()));
-        } catch (NumberFormatException ignored) {
-            return -1L;
+            failure("locator dispatch failed", error);
         }
     }
 
@@ -437,7 +383,7 @@ public final class WeChatAntiRecall extends XposedModule {
             insertMarkerOnce(recall);
         } catch (Throwable error) {
             insertedMarkers.remove(markerKey(recall));
-            failure("recall marker insertion failed", error);
+            failure("marker insert failed", error);
         }
     }
 
@@ -458,18 +404,12 @@ public final class WeChatAntiRecall extends XposedModule {
                 Math.max(System.currentTimeMillis(), recall.createTime + 1));
         invoke(cache.messageSetIsSend, marker, 0);
         invoke(cache.messageSetStatus, marker, 6);
-        String locator = LOCATOR_PREFIX + recall.localId;
-        invoke(cache.messageSetMsgSource, marker, locator);
-        invoke(cache.messageSetReserved, marker, locator);
 
         long insertedId = number(invoke(cache.insertMessage, null, marker)).longValue();
         if (insertedId > 0) {
             markerTargets.put(insertedId, new LocatorTarget(recall.talker, recall.localId));
-            info("recall marker inserted localId=" + insertedId
-                    + " for serverId=" + recall.serverId);
         } else {
             insertedMarkers.remove(key);
-            info("recall marker insert failed for serverId=" + recall.serverId);
         }
     }
 
@@ -479,7 +419,7 @@ public final class WeChatAntiRecall extends XposedModule {
 
     private static ScheduledThreadPoolExecutor createFinalizer() {
         ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, runnable -> {
-            Thread thread = new Thread(runnable, "wechat-anti-recall-finalizer");
+            Thread thread = new Thread(runnable, "mh-worker");
             thread.setDaemon(true);
             return thread;
         });
@@ -489,11 +429,15 @@ public final class WeChatAntiRecall extends XposedModule {
     }
 
     private void info(String message) {
-        log(Log.INFO, TAG, message);
+        if (DEBUG) {
+            log(Log.INFO, TAG, message);
+        }
     }
 
     private void failure(String message, Throwable error) {
-        log(Log.ERROR, TAG, message, error);
+        if (DEBUG) {
+            log(Log.ERROR, TAG, message, error);
+        }
     }
 
     private static Number number(Object value) {
@@ -651,16 +595,12 @@ public final class WeChatAntiRecall extends XposedModule {
         final Method messageIsSend;
         final Method messageGetContent;
         final Method messageGetTalker;
-        final Method messageGetMsgSource;
-        final Method messageGetReserved;
         final Method messageSetTalker;
         final Method messageSetContent;
         final Method messageSetType;
         final Method messageSetCreateTime;
         final Method messageSetIsSend;
         final Method messageSetStatus;
-        final Method messageSetMsgSource;
-        final Method messageSetReserved;
         final Method insertMessage;
         final Method revokeMethod;
         final Method rendererMethod;
@@ -709,16 +649,12 @@ public final class WeChatAntiRecall extends XposedModule {
             messageIsSend = method(messageClass, spec.messageIsSend);
             messageGetContent = method(messageClass, spec.messageGetContent);
             messageGetTalker = method(messageClass, spec.messageGetTalker);
-            messageGetMsgSource = method(messageClass, spec.messageGetMsgSource);
-            messageGetReserved = method(messageClass, spec.messageGetReserved);
             messageSetTalker = method(messageClass, spec.messageSetTalker, String.class);
             messageSetContent = method(messageClass, spec.messageSetContent, String.class);
             messageSetType = method(messageClass, "setType", int.class);
             messageSetCreateTime = method(messageClass, spec.messageSetCreateTime, long.class);
             messageSetIsSend = method(messageClass, spec.messageSetIsSend, int.class);
             messageSetStatus = method(messageClass, spec.messageSetStatus, int.class);
-            messageSetMsgSource = method(messageClass, spec.messageSetMsgSource, String.class);
-            messageSetReserved = method(messageClass, spec.messageSetReserved, String.class);
             insertMessage = method(messageLogicClass, spec.insertMessage, messageClass);
             revokeMethod = findRevokeMethod(consumerClass, spec.revokeMethod, envelopeClass);
             rendererMethod = findRendererMethod(rendererClass, spec.rendererMethod,
@@ -733,9 +669,6 @@ public final class WeChatAntiRecall extends XposedModule {
 
             itemHolderField = field(rendererMethod.getParameterTypes()[3], spec.itemHolderField);
             holderMessageField = field(itemHolderField.getType(), spec.holderMessageField);
-            // The system item renderer declares its first parameter as the base holder, while
-            // the NeatTextView field lives on the concrete holder. Resolve that field lazily
-            // from the first rendered system row, then reuse it for subsequent bindings.
             neatTextSetText = null;
 
             eventPayloadField = field(eventClass, spec.eventPayloadField);
